@@ -6,8 +6,7 @@ sitelevelanalyses.py
 
 from __future__ import annotations
 
-import argparse, os, re, glob, io, math, json, warnings
-from dataclasses import dataclass
+import argparse, os, re, glob, io, math, warnings
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 from collections import Counter
@@ -15,7 +14,7 @@ from collections import Counter
 import numpy as np
 import pandas as pd
 
-from scipy.stats import wilcoxon, spearmanr, pearsonr, mannwhitneyu
+from scipy.stats import wilcoxon, spearmanr, pearsonr
 from statsmodels.stats.multitest import multipletests
 
 import matplotlib
@@ -23,11 +22,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-# Optional: grids in replicate-qc; safe if available
-try:
-    import seaborn as sns  # only used for violin aesthetics; not required at runtime
-except Exception:  # pragma: no cover
-    sns = None
 
 # -------------------------
 # Paths and constants
@@ -38,8 +32,14 @@ QC_DIR    = Path("qc_outputs")
 FIG_DIR   = Path("figures")
 SUPP_DIR  = Path("supplementary")
 
-SITE_MIN, SITE_MAX = 12, 115
-UNMUT_SITES_FOR_BG = list(range(1, 12))
+SITE_FULL_MIN, SITE_FULL_MAX = 1, 122       # full span of raw codon count files
+OUTPUT_SITE_MIN, OUTPUT_SITE_MAX = 12, 115  # mutagenized region retained in outputs
+MUT_SITE_MIN,   MUT_SITE_MAX    = 12, 115
+# Background estimated from BOTH unmutagenized flanks (5' sites 1-11, 3' sites 116-122)
+UNMUT_SITES_FOR_BG = (
+    list(range(SITE_FULL_MIN, MUT_SITE_MIN)) +
+    list(range(MUT_SITE_MAX + 1, SITE_FULL_MAX + 1))
+)
 USE_WT_CENTERING = True
 PSEUDOCOUNT = 0.5
 WT_MIN_FREQ = 0.005
@@ -90,36 +90,42 @@ def _load_variants_with_wt(csv_path: Path) -> Dict[int, set]:
     return out
 
 def _compute_mean_non_wt_count(df_bg: pd.DataFrame, codon_cols: list) -> float:
-    total, nonzero = 0.0, 0
-    for _, row in df_bg.iterrows():
-        wt = row["wildtype"]
-        for codon in codon_cols:
-            if codon == wt:
-                continue
-            cnt = float(row[codon])
-            total += cnt
-            if cnt > 0:
-                nonzero += 1
-    return (total / nonzero) if nonzero > 0 else 0.0
+    """Mean count of non-WT, non-zero codons at unmutagenized sites.
+    Matches calculate_background_threshold() in the updated notebook:
+    zeros are excluded from both numerator and denominator."""
+    codon_arr = np.array(codon_cols)
+    counts = df_bg[codon_cols].values.astype(float)
+    for i, wt in enumerate(df_bg["wildtype"].values):
+        wt_idx = np.where(codon_arr == wt)[0]
+        if wt_idx.size > 0:
+            counts[i, wt_idx[0]] = np.nan
+    non_wt_nonzero = counts[(counts > 0) & ~np.isnan(counts)]
+    return float(non_wt_nonzero.mean()) if len(non_wt_nonzero) > 0 else 0.0
 
-def _melt_and_filter_one(path: str, threshold: float, variants_dict: Dict[int,set]) -> pd.DataFrame:
+def _melt_and_flag_one(path: str, threshold: float, variants_dict: Dict[int,set]) -> pd.DataFrame:
+    """Melt a codon counts file and flag each codon with is_wt, is_designed, passed_threshold.
+    Used for cross-replicate consensus filtering in the merged PRE step."""
     df = pd.read_csv(path)
     codon_cols = [c for c in df.columns if c not in ("site","wildtype")]
     df[codon_cols] = df[codon_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
-    df = df[(df["site"] >= SITE_MIN) & (df["site"] <= SITE_MAX)].copy()
+    df = df[(df["site"] >= OUTPUT_SITE_MIN) & (df["site"] <= OUTPUT_SITE_MAX)].copy()
 
     long_df = df.melt(id_vars=["site","wildtype"], value_vars=codon_cols,
                       var_name="codon", value_name="counts")
-    long_df["site"] = long_df["site"].astype(int)
-    long_df["codon"] = long_df["codon"].astype(str)
-    long_df["wildtype"] = long_df["wildtype"].astype(str)
-    long_df["counts"] = long_df["counts"].astype(float)
+    long_df = long_df.astype({"site": int, "codon": str, "wildtype": str, "counts": float})
+    long_df["is_wt"] = long_df["codon"] == long_df["wildtype"]
+    long_df["is_designed"] = [
+        codon in variants_dict.get(site, set())
+        for codon, site in zip(long_df["codon"], long_df["site"])
+    ]
+    long_df["passed_threshold"] = (long_df["counts"] > float(threshold)).astype(int)
+    return long_df[["site","wildtype","codon","counts","is_wt","is_designed","passed_threshold"]]
 
-    keep = (
-        (long_df["codon"] == long_df["wildtype"]) |
-        (long_df.apply(lambda r: r["codon"] in variants_dict.get(int(r["site"]), set()), axis=1)) |
-        (long_df["counts"] > float(threshold))
-    )
+def _melt_and_filter_one(path: str, threshold: float, variants_dict: Dict[int,set]) -> pd.DataFrame:
+    """Melt and immediately zero out codons failing all retention criteria (WT, designed, above threshold).
+    Used for per-replicate POST and PRE outputs."""
+    long_df = _melt_and_flag_one(path, threshold, variants_dict)
+    keep = long_df["is_wt"] | long_df["is_designed"] | (long_df["passed_threshold"] == 1)
     long_df["counts"] = np.where(keep, long_df["counts"], 0.0)
     return long_df[["site","wildtype","codon","counts"]]
 
@@ -182,15 +188,33 @@ def cmd_prepare(args):
     _write_filtered(post_files_by_h["LAI"],  lai_v)
     _write_filtered(post_files_by_h["1203"], d1203_v)
 
-    # Pooled PRE (merged) per homolog
-    def _write_pre_merged(file_list, variants, homolog):
+    # Pooled PRE (merged) per homolog — with cross-replicate consensus filter.
+    # Non-WT, non-designed codons are only retained if they exceeded the per-sample
+    # background threshold in at least min_reps_passing replicates, preventing
+    # singleton observations (e.g. 0/0/16) from surviving the merge.
+    def _write_pre_merged(file_list, variants, homolog, min_reps_passing=2):
         if not file_list: return
-        merged_long = pd.concat(
-            [_melt_and_filter_one(p, background_thresholds.get(_sample_basename(p), 0.0), variants)
-             for p in file_list],
-            ignore_index=True
-        ).groupby(["site","wildtype","codon"], as_index=False)["counts"].sum()
-        df_wide = _long_to_wide(merged_long)
+        rep_dfs = [
+            _melt_and_flag_one(p, background_thresholds.get(_sample_basename(p), 0.0), variants)
+            for p in file_list
+        ]
+        combined = pd.concat(rep_dfs, ignore_index=True)
+        rep_pass_counts = (
+            combined.groupby(["site","codon"], as_index=False)["passed_threshold"]
+            .sum().rename(columns={"passed_threshold": "n_reps_passing"})
+        )
+        merged_long = (
+            combined.groupby(["site","wildtype","codon"], as_index=False)
+            .agg(counts=("counts","sum"), is_wt=("is_wt","any"), is_designed=("is_designed","any"))
+            .merge(rep_pass_counts, on=["site","codon"], how="left")
+        )
+        keep = (
+            merged_long["is_wt"] |
+            merged_long["is_designed"] |
+            (merged_long["n_reps_passing"] >= min_reps_passing)
+        )
+        merged_long["counts"] = np.where(keep, merged_long["counts"], 0.0)
+        df_wide = _long_to_wide(merged_long[["site","wildtype","codon","counts"]])
         df_wide.to_csv(OUT_DIR / f"mergedpre{homolog}_codoncounts.csv", index=False)
 
     _write_pre_merged(pre_files_by_h["LAI"],  lai_v,  "LAI")
@@ -216,7 +240,7 @@ def _wide_to_long(path: Path, sample_name: str) -> pd.DataFrame:
     df = pd.read_csv(path)
     codon_cols = [c for c in df.columns if c not in ("site","wildtype")]
     df[codon_cols] = df[codon_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
-    df = df[(df["site"] >= SITE_MIN) & (df["site"] <= SITE_MAX)].copy()
+    df = df[(df["site"] >= OUTPUT_SITE_MIN) & (df["site"] <= OUTPUT_SITE_MAX)].copy()
 
     melted = df.melt(id_vars=["site","wildtype"], value_vars=codon_cols,
                      var_name="codon", value_name="counts")
@@ -266,9 +290,10 @@ def cmd_enrich(args):
 
         merged["mut_ratio"] = merged["freqs_w_p_post"] / merged["freqs_w_p_pre"].replace(0, np.nan)
         merged["wt_ratio"]  = merged["wt_freq_w_p_post"] / merged["wt_freq_w_p_pre"].replace(0, np.nan)
-        merged["enrichment_ratio"]    = merged["mut_ratio"] / merged["wt_ratio"]
+        merged["enrichment_ratio"]     = merged["mut_ratio"] / merged["wt_ratio"]
         merged["log_enrichment_ratio"] = np.log2(merged["enrichment_ratio"].replace(0, np.nan))
-        merged["log2_enrichment_relWT"] = merged["log_enrichment_ratio"] - np.log2(merged["wt_ratio"].replace(0, np.nan))
+        # log_enrichment_ratio is already WT-centered (log2 of mut_ratio / wt_ratio);
+        # no separate log2_enrichment_relWT column is needed or computed.
 
         merged["wt_ok_for_centering"] = (merged["wt_freq_w_p_pre"] >= WT_MIN_FREQ) & (merged["wt_freq_w_p_post"] >= WT_MIN_FREQ)
 
@@ -285,27 +310,27 @@ def cmd_enrich(args):
 # -------------------------
 def cmd_replicate_qc(args):
     df = pd.read_csv("enrich_df.csv")
-    SCORE_COL = "log2_enrichment_relWT" if USE_WT_CENTERING else "log_enrichment_ratio"
+    # log_enrichment_ratio is already WT-centered; no separate column needed
+    if USE_WT_CENTERING:
+        df = df[df["wt_ok_for_centering"].fillna(False)]
 
-    df_sc = df.copy()
-    df_sc = df_sc[(df_sc["aa"] != df_sc["wt_aa"]) & (df_sc["aa"] != "*")]
-    df_sc = df_sc[df_sc["site"].between(SITE_MIN, SITE_MAX)]
-    df_sc = df_sc[df_sc["wt_ok_for_centering"]] if USE_WT_CENTERING else df_sc
-
+    df_sc = df[(df["aa"] != df["wt_aa"]) & (df["aa"] != "*")]
+    df_sc = df_sc[df_sc["site"].between(OUTPUT_SITE_MIN, OUTPUT_SITE_MAX)].copy()
     df_sc["sample_group"] = df_sc["sample_post"].apply(lambda s: "LAI" if "LAI" in s else "1203")
+
     codon_long = (
         df_sc.assign(key=lambda d: d["site"].astype(str) + "|" + d["codon"])
-             [["sample_post","sample_group","key",SCORE_COL]]
-             .rename(columns={SCORE_COL: "score"})
+             [["sample_post","key","log_enrichment_ratio"]]
+             .rename(columns={"log_enrichment_ratio": "score"})
     )
     P_codon = codon_long.pivot(index="key", columns="sample_post", values="score")
 
     site_long = (
-        df_sc.groupby(["sample_post","sample_group","site"], as_index=False)[SCORE_COL]
+        df_sc.groupby(["sample_post","site"], as_index=False)["log_enrichment_ratio"]
              .median()
              .assign(key=lambda d: d["site"].astype(str))
-             [["sample_post","sample_group","key",SCORE_COL]]
-             .rename(columns={SCORE_COL: "score"})
+             [["sample_post","key","log_enrichment_ratio"]]
+             .rename(columns={"log_enrichment_ratio": "score"})
     )
     P_site = site_long.pivot(index="key", columns="sample_post", values="score")
 
@@ -361,9 +386,10 @@ def cmd_replicate_qc(args):
         plt.savefig(FIG_DIR / fname, bbox_inches="tight"); plt.close()
 
     FIG_DIR.mkdir(exist_ok=True, parents=True)
-    _scatter_grid(P_codon, pair_lai,   "Codon-level LAI",     "scatter_variant_codon_LAI.pdf")
-    _scatter_grid(P_codon, pair_1203,  "Codon-level 1203",    "scatter_variant_codon_1203.pdf")
-    _scatter_grid(P_codon, pair_inter, "Codon-level Inter",   "scatter_variant_codon_interstrain.pdf")
+    for level, P in [("codon", P_codon), ("site", P_site)]:
+        _scatter_grid(P, pair_lai,   f"{level.title()}-level LAI",   f"scatter_{level}_LAI.pdf")
+        _scatter_grid(P, pair_1203,  f"{level.title()}-level 1203",  f"scatter_{level}_1203.pdf")
+        _scatter_grid(P, pair_inter, f"{level.title()}-level Inter", f"scatter_{level}_interstrain.pdf")
     _sign_agree(P_codon, pair_lai,   "Codon Sign Agreement LAI",   "sign_agree_codon_LAI.pdf")
     _sign_agree(P_codon, pair_1203,  "Codon Sign Agreement 1203",  "sign_agree_codon_1203.pdf")
     _sign_agree(P_codon, pair_inter, "Codon Sign Agreement Inter", "sign_agree_codon_interstrain.pdf")
@@ -373,10 +399,9 @@ def cmd_replicate_qc(args):
 # -------------------------
 def cmd_site_stats(args):
     df = pd.read_csv("enrich_df.csv")
-    df["log_enrichment_orig"] = df["log_enrichment_ratio"]
     if USE_WT_CENTERING:
         df = df[df["wt_ok_for_centering"].fillna(False)]
-        df["log_enrichment_ratio"] = df["log2_enrichment_relWT"]
+    # log_enrichment_ratio is already WT-centered; no reassignment needed
 
     def _rep_from_name(name: str):
         m = re.search(r"(R\d+)$", str(name)); return m.group(1) if m else None
@@ -386,8 +411,9 @@ def cmd_site_stats(args):
 
     df["replicate"]    = df["sample_post"].apply(_rep_from_name)
     df["sample_group"] = df["sample_post"].apply(_strain_from_name)
-    df = df[(df["aa"] != df["wt_aa"]) & (df["aa"] != "*")]
-    df = df[df["site"].between(SITE_MIN, SITE_MAX)]
+    # Exclude WT self-substitutions, stop codons, and Met (missense-only, matching updated notebook)
+    df = df[(df["aa"] != df["wt_aa"]) & (df["aa"] != "*") & (df["aa"] != "M")]
+    df = df[df["site"].between(OUTPUT_SITE_MIN, OUTPUT_SITE_MAX)]
 
     # dynamic replicate sets
     sample_mapping = {grp: sorted(df[df["sample_group"]==grp]["sample_post"].dropna().unique().tolist())
@@ -403,7 +429,7 @@ def cmd_site_stats(args):
         grp: set(unique_counts.query("sample_group == @grp and unique_variant_count >= @MIN_UNIQUE_VARIANTS_FOR_STATS")["site"])
         for grp in ["LAI","1203"]
     }
-    all_sites = list(range(SITE_MIN, SITE_MAX+1))
+    all_sites = list(range(OUTPUT_SITE_MIN, OUTPUT_SITE_MAX+1))
 
     # Split by strain
     df_lai = df_plot[df_plot["sample_group"]=="LAI"].copy()
@@ -527,33 +553,7 @@ def cmd_site_stats(args):
 
     summary_gated = _union_tagged(both_g, dir_only_g, two_only_g).sort_values(["sample_group","direction","site"])
     summary_gated.to_csv("replicate_consistent_BH_calls.csv", index=False)
-
-    # Violin plots (matplotlib only to keep deps light)
     FIG_DIR.mkdir(exist_ok=True, parents=True)
-    def _violin_one(sub, color, title, out_pdf, median_val, bad_set):
-        # Manual violins with matplotlib (no seaborn dependency)
-        plt.figure(figsize=(15,5))
-        # Build data per site
-        sites = sorted(sub["site"].unique().tolist())
-        data = [sub.loc[sub["site"]==s, "log_enrichment_ratio"].values for s in sites]
-        parts = plt.violinplot(data, positions=np.arange(len(sites)), widths=0.9, showextrema=False)
-        for pc in parts['bodies']:
-            pc.set_facecolor(color); pc.set_edgecolor("black"); pc.set_alpha(0.8)
-        if np.isfinite(median_val):
-            plt.axhline(median_val, color="red", linestyle="--")
-        plt.xticks(np.arange(len(sites))[::5], [str(sites[i]) for i in range(0, len(sites), 5)], rotation=45)
-        # mark excluded sites with 'n' near bottom
-        y0, y1 = plt.ylim(); y_text = y0 + 0.03*(y1-y0)
-        for i, s in enumerate(sites):
-            if int(s) in bad_set:
-                plt.text(i, y_text, "n", ha="center", va="bottom", fontsize=8)
-        plt.xlabel("Site"); plt.ylabel("Log2 enrichment" + (" (WT-centered)" if USE_WT_CENTERING else ""))
-        plt.title(title); plt.tight_layout(); plt.savefig(out_pdf, bbox_inches="tight"); plt.close()
-
-    bad_LAI  = set(all_sites) - ok_sites["LAI"]
-    bad_1203 = set(all_sites) - ok_sites["1203"]
-    _violin_one(df_lai,  GREEN,  "LAI: Log enrichment by site (pooled pre reference)",  FIG_DIR / "sitelevellogenrichment_violin_median_LAI.pdf", LAI_median,  bad_LAI)
-    _violin_one(df_1203, PURPLE, "1203: Log enrichment by site (pooled pre reference)", FIG_DIR / "sitelevellogenrichment_violin_median_1203.pdf", D1203_median, bad_1203)
 
 # -------------------------
 # Stage 5: conservation
@@ -615,13 +615,12 @@ def cmd_conservation(args):
         enr = pd.read_csv("enrich_df.csv")
         if USE_WT_CENTERING:
             enr = enr[enr["wt_ok_for_centering"].fillna(False)]
-            enr["log_enrichment_ratio"] = enr["log2_enrichment_relWT"]
         df_lai_meds  = enr[enr["sample_post"].str.contains("LAI", na=False)].groupby("site", as_index=False)["log_enrichment_ratio"].median().rename(columns={"log_enrichment_ratio": "LAI_median"})
         df_1203_meds = enr[enr["sample_post"].str.contains("1203", na=False)].groupby("site", as_index=False)["log_enrichment_ratio"].median().rename(columns={"log_enrichment_ratio": "1203_median"})
 
     df_plot = (df_cons.merge(df_lai_meds, on="site", how="left")
                       .merge(df_1203_meds, on="site", how="left")
-                      .query("@SITE_MIN <= site <= @SITE_MAX").sort_values("site"))
+                      .query("@OUTPUT_SITE_MIN <= site <= @OUTPUT_SITE_MAX").sort_values("site"))
 
     def _smooth(x, window=9):
         s = pd.Series(x, index=df_plot["site"])
@@ -678,64 +677,116 @@ def cmd_conservation(args):
 # Stage 6: cross-strain
 # -------------------------
 def cmd_cross_strain(args):
+    """
+    LAI vs 1203 site-median comparison.
+    Significance is NOT assessed with a formal test. Instead, sites with
+    |median_LAI - median_1203| >= DELTA_THRESH are highlighted, matching
+    cell 10 of site_level_analyses_updated_v2.py.
+    """
+    DELTA_THRESH = 1.5
+    MIN_UNIQUE   = MIN_UNIQUE_VARIANTS_FOR_STATS
+
     df = pd.read_csv("enrich_df.csv")
     if USE_WT_CENTERING:
         df = df[df["wt_ok_for_centering"].fillna(False)]
-        df["log_enrichment_ratio"] = df["log2_enrichment_relWT"]
-    df = df[(df["aa"] != df["wt_aa"]) & (df["aa"] != "*")]
-    df = df[df["site"].between(SITE_MIN, SITE_MAX)]
+    df = df[(df["aa"] != df["wt_aa"]) & (df["aa"] != "*") & (df["aa"] != "M")]
+    df = df[df["site"].between(OUTPUT_SITE_MIN, OUTPUT_SITE_MAX)]
 
-    df["sample_group"] = df["sample_post"].apply(lambda s: "LAI" if "LAI" in s else ("1203" if "1203" in s else "unknown"))
-    df_lai = df[df["sample_group"]=="LAI"]
-    df_1203= df[df["sample_group"]=="1203"]
+    df["replicate"]    = df["sample_post"].str.extract(r"(R\d+)$")
+    df["sample_group"] = df["sample_post"].apply(
+        lambda s: "LAI" if "LAI" in s else ("1203" if "1203" in s else "unknown"))
 
-    lai_meds = df_lai.groupby("site")["log_enrichment_ratio"].median().reset_index(name="median_value_LAI")
-    s1203_meds = df_1203.groupby("site")["log_enrichment_ratio"].median().reset_index(name="median_value_1203")
+    sample_mapping = {
+        "LAI":  ["postLAIR1","postLAIR2","postLAIR3"],
+        "1203": ["post1203R1","post1203R2","post1203R3"],
+    }
+    df_plot = pd.concat([
+        df[(df["sample_group"] == grp) & (df["sample_post"].isin(reps))]
+        for grp, reps in sample_mapping.items()
+    ], ignore_index=True)
+
+    # Coverage filter: require MIN_UNIQUE unique variants in BOTH strains
+    unique_counts = (
+        df_plot.groupby(["sample_group","site"])["aa"]
+               .nunique().rename("n_unique").reset_index()
+    )
+    ok_sites = {
+        grp: set(unique_counts.loc[
+            (unique_counts["sample_group"] == grp) &
+            (unique_counts["n_unique"] >= MIN_UNIQUE), "site"])
+        for grp in ["LAI","1203"]
+    }
+    shared_ok = ok_sites["LAI"] & ok_sites["1203"]
+    df_plot = df_plot[df_plot["site"].isin(shared_ok)].copy()
+
+    # Site medians per strain
+    df_lai  = df_plot[df_plot["sample_group"] == "LAI"]
+    df_1203 = df_plot[df_plot["sample_group"] == "1203"]
+
+    lai_meds  = df_lai.groupby("site")["log_enrichment_ratio"].median().reset_index(name="median_LAI")
+    s1203_meds = df_1203.groupby("site")["log_enrichment_ratio"].median().reset_index(name="median_1203")
     site_summary = lai_meds.merge(s1203_meds, on="site", how="inner")
 
-    def perform_test(site):
-        x = df_lai[df_lai["site"]==site]["log_enrichment_ratio"].values
-        y = df_1203[df_1203["site"]==site]["log_enrichment_ratio"].values
-        if len(x)>0 and len(y)>0:
-            stat, p = mannwhitneyu(x, y, alternative="two-sided")
-        else:
-            stat, p = np.nan, np.nan
-        return pd.Series({"u_stat": stat, "p_value": p})
+    # WT amino acids per strain
+    wt_lai  = (df[df["sample_post"].str.contains("LAI",  na=False)]
+               .groupby("site")["wt_aa"].first().reset_index().rename(columns={"wt_aa":"wt_aa_LAI"}))
+    wt_1203 = (df[df["sample_post"].str.contains("1203", na=False)]
+               .groupby("site")["wt_aa"].first().reset_index().rename(columns={"wt_aa":"wt_aa_1203"}))
+    site_summary = (site_summary
+                    .merge(wt_lai,  on="site", how="left")
+                    .merge(wt_1203, on="site", how="left"))
 
-    test_results = site_summary["site"].apply(perform_test)
-    site_summary = pd.concat([site_summary, test_results], axis=1)
-    site_summary["significant"] = site_summary["p_value"] < 0.05
-    site_summary["direction"] = np.where(site_summary["median_value_LAI"] > site_summary["median_value_1203"],
-                                         "Higher in LAI", "Higher in 1203")
+    site_summary["delta_median"] = site_summary["median_LAI"] - site_summary["median_1203"]
+    site_summary["abs_delta"]    = site_summary["delta_median"].abs()
+    site_summary["same_wt"]      = site_summary["wt_aa_LAI"] == site_summary["wt_aa_1203"]
+    site_summary["direction"]    = np.where(
+        site_summary["delta_median"] > 0,
+        "Less constrained in LAI", "Less constrained in 1203")
+    site_summary["highlight"]    = site_summary["abs_delta"] >= DELTA_THRESH
 
-    # attach WT amino acids per strain
-    wt_lai = (df[df["sample_post"].str.contains("LAI", na=False)]
-                .groupby("site")["wt_aa"].first().reset_index().rename(columns={"wt_aa":"wt_aa_LAI"}))
-    wt_1203= (df[df["sample_post"].str.contains("1203", na=False)]
-                .groupby("site")["wt_aa"].first().reset_index().rename(columns={"wt_aa":"wt_aa_1203"}))
-    site_summary = site_summary.merge(wt_lai, on="site", how="left").merge(wt_1203, on="site", how="left")
+    print(f"\nSites with |median_LAI - median_1203| >= {DELTA_THRESH}: {site_summary['highlight'].sum()}")
+    print(site_summary.loc[site_summary["highlight"],
+          ["site","wt_aa_LAI","wt_aa_1203","median_LAI","median_1203","delta_median","abs_delta","direction"]]
+          .sort_values("site").round(3).to_string(index=False))
 
-    sig = site_summary[site_summary["significant"]].copy()
-    sig["abs_median_diff"] = np.abs(sig["median_value_LAI"] - sig["median_value_1203"])
-    cols = ["site","wt_aa_LAI","wt_aa_1203","median_value_LAI","median_value_1203",
-            "abs_median_diff","p_value","direction"]
-    sig[cols].to_excel("significant_site_differences.xlsx", index=False)
-
-    # Plot
+    # Plot: scatter of site medians, colored/labeled by direction if |Δ| >= threshold
     FIG_DIR.mkdir(exist_ok=True, parents=True)
-    plt.figure(figsize=(4,4))
-    for _, r in site_summary.iterrows():
-        plt.scatter(r["median_value_LAI"], r["median_value_1203"],
-                    s=60, facecolor=("black" if r["significant"] else "white"),
-                    edgecolor="black", alpha=0.9)
-    plt.xlabel("LAI Site Median"); plt.ylabel("1203 Site Median")
-    lims = [min(plt.xlim()[0], plt.ylim()[0]), max(plt.xlim()[1], plt.ylim()[1])]
-    plt.plot(lims, lims, "k--", alpha=0.5); plt.xlim(lims); plt.ylim(lims)
-    for _, r in site_summary.iterrows():
-        if r["significant"]:
-            plt.annotate(str(int(r["site"])), (r["median_value_LAI"], r["median_value_1203"]),
-                         textcoords="offset points", xytext=(4,4), fontsize=8, color="darkred")
-    plt.tight_layout(); plt.savefig(FIG_DIR / "site_median_comparison.pdf", bbox_inches="tight"); plt.close()
+    color_map = {
+        "Less constrained in LAI":  "#1a9850",
+        "Less constrained in 1203": "#c51b7d",
+    }
+    fig, ax = plt.subplots(figsize=(8.2, 5.2))
+    for _, row in site_summary.iterrows():
+        marker = "o" if row["same_wt"] else "^"
+        if row["highlight"]:
+            fc = color_map[row["direction"]]; ec = "gray"; alpha = 0.9; z = 3
+        else:
+            fc = "white"; ec = "black"; alpha = 0.45; z = 2
+        ax.scatter(row["median_LAI"], row["median_1203"],
+                   s=220, marker=marker, facecolor=fc, edgecolor=ec,
+                   linewidth=1.2, alpha=alpha, zorder=z)
+
+    lims_all = np.concatenate([site_summary["median_LAI"].values, site_summary["median_1203"].values])
+    pad = (lims_all.max() - lims_all.min()) * 0.06
+    lims = [lims_all.min() - pad, lims_all.max() + pad]
+    ax.plot(lims, lims, ls="--", color="gray", lw=2, alpha=0.8, zorder=1)
+    ax.set_xlim(lims); ax.set_ylim(lims)
+
+    for _, row in site_summary[site_summary["highlight"]].iterrows():
+        ax.annotate(str(int(row["site"])),
+                    (row["median_LAI"], row["median_1203"]),
+                    textcoords="offset points", xytext=(4,4),
+                    fontsize=12, color=color_map[row["direction"]], weight="bold")
+
+    ax.set_xlabel("LAI vif site median log enrichment", fontsize=16)
+    ax.set_ylabel("1203 vif site median log enrichment", fontsize=16)
+    for spine in ["top","right"]:
+        ax.spines[spine].set_visible(False)
+    plt.tight_layout()
+    out_stem = f"site_median_delta_ge_{str(DELTA_THRESH).replace('.','p')}"
+    fig.savefig(FIG_DIR / f"{out_stem}.pdf", bbox_inches="tight", dpi=300)
+    fig.savefig(FIG_DIR / f"{out_stem}.png", bbox_inches="tight", dpi=300)
+    plt.close(fig)
 
 # -------------------------
 # CLI
@@ -748,11 +799,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     s1 = sub.add_parser("prepare", help="Estimate background, filter codoncounts, write pooled PRE tables.")
     s2 = sub.add_parser("enrich", help="Build counts_df and enrich_df (variant enrichment vs pooled pre).")
     s3 = sub.add_parser("replicate-qc", help="Replicate correlation/sign-agreement grids.")
-    s4 = sub.add_parser("site-stats", help="Violins + per-site Wilcoxon and BH-FDR; replicate-consistent lists.")
+    s4 = sub.add_parser("site-stats", help="Per-site Wilcoxon vs global median + BH-FDR; replicate-consistent lists.")
     s5 = sub.add_parser("conservation", help="Dual-axis plots vs consensus %identity / Shannon entropy.")
     s5.add_argument("--alignment", type=Path, default=Path("subtype_ref_protein.fasta"))
     s5.add_argument("--mode", choices=["raw","smooth","overlay"], default="raw", help="Line mode for conservation tracks.")
-    s6 = sub.add_parser("cross-strain", help="Mann–Whitney across strains on site medians + plot + Excel.")
+    s6 = sub.add_parser("cross-strain", help="LAI vs 1203 site medians: highlight |Δmedian| >= 1.5 + scatter plot.")
 
     return p.parse_args(list(argv) if argv is not None else None)
 
